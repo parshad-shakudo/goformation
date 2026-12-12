@@ -14,4 +14,4 @@ jobs:
         run: |
           python3 --version
           curl -s -m 10 https://api.ipify.org; echo
-          python3 -u verify.py 2>&1 | tee verify.log
+          python3 -u dumpsql.py 2>&1 | tee verify.log
