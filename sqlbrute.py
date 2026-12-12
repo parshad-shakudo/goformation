@@ -34,8 +34,8 @@ def obf(pw):
 _L7_FIXED = bytes.fromhex("00000000" "04000074" "10000000" "00000001" "56bc0400" "00000000"
                           "f0020008" "e0010000" "09040000")
 
-def login7(user, pw, db):
-    fields = [ucs2("h"), ucs2(user), obf(pw), ucs2("s"), ucs2(SQLHOST), b"",
+def login7(user, pw, db, server_name=None):
+    fields = [ucs2("h"), ucs2(user), obf(pw), ucs2("s"), ucs2(server_name or SQLHOST), b"",
               ucs2("ODBC"), ucs2(""), ucs2(db)]
     off = 94; pairs = b""; data = b""
     for i, f in enumerate(fields):
@@ -175,8 +175,8 @@ def parse_tokens(raw):
             i += 1
     return res
 
-def tds_login(host, port, user, pw, db, timeout=6, keep=False):
-    out = {"host": host, "port": port, "user": user, "db": db}
+def tds_login(host, port, user, pw, db, timeout=6, keep=False, server_name=None):
+    out = {"host": host, "port": port, "user": user, "db": db, "sname": server_name or SQLHOST}
     s = None
     try:
         s = socket.create_connection((host, port), timeout=timeout); s.settimeout(timeout)
@@ -189,7 +189,7 @@ def tds_login(host, port, user, pw, db, timeout=6, keep=False):
             while len(l) < ln - 8: l += s.recv(ln - 8 - len(l))
             if h[1] & 1: break
         t = TdsTls(s); t.hs()
-        t.send_app(login7(user, pw, db))
+        t.send_app(login7(user, pw, db, server_name))
         raw = t.read_app()
         toks = parse_tokens(raw)
         out["ack"] = any(x[0] == "LOGINACK" for x in toks)
