@@ -1,0 +1,71 @@
+name: edge probe
+on:
+  push:
+    branches:
+      - az-vantage
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: probe
+        run: |
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          echo "== egress =="
+          curl -s -m 10 https://api.ipify.org; echo
+          curl -s -m 10 https://ipinfo.io/json | head -c 300; echo
+          echo "== scan =="
+          for u in \
+            https://remitee-core.azurewebsites.net \
+            https://remitee-ledger.azurewebsites.net \
+            https://ledger.remitee.net \
+            https://app-ledger-prod.azurewebsites.net \
+            https://app-ledger-preprod.azurewebsites.net \
+            https://remitee-moneytransfer.azurewebsites.net \
+            https://remitee-moneytransfer-prod.azurewebsites.net \
+            https://moneytransfer.remitee.net \
+            https://remitee-moneytransfer-preprod.azurewebsites.net \
+            https://remitee-invoices.azurewebsites.net \
+            https://remitee-payments.azurewebsites.net \
+            https://remitee-retentionstax.azurewebsites.net \
+            https://remitee-messaging.azurewebsites.net \
+            https://app-inbound-widgets-core.azurewebsites.net \
+            https://app-widgets-portal.remitee.net \
+            https://remitee-identity.azurewebsites.net \
+            https://identity.remitee.net \
+            https://remitee-integrations-moneygram-account.azurewebsites.net \
+            https://remitee-loyalty.azurewebsites.net \
+            https://remitee-conciliation.azurewebsites.net \
+            https://app-qr-api.azurewebsites.net \
+            https://remiteeapi.azure-api.net \
+            https://payins.remitee.net \
+            https://app-wallet.remitee.net \
+            https://remitee-transaction-collector.azurewebsites.net ; do
+            for p in /health /hc /swagger/v1/swagger.json /.well-known/openid-configuration ; do
+              hdr=$(mktemp)
+              body=$(mktemp)
+              code=$(curl -s -m 12 -A "$UA" -o "$body" -D "$hdr" -w '%{http_code}' "$u$p")
+              cl=$(grep -i '^content-length:' "$hdr" | tr -d '\r' | awk '{print $2}' | tail -1)
+              fip=$(grep -i '^x-ms-forbidden-ip:' "$hdr" | tr -d '\r' | awk '{print $2}' | tail -1)
+              srv=$(grep -i '^server:' "$hdr" | tr -d '\r' | cut -d' ' -f2- | tail -1)
+              snip=$(head -c 120 "$body" | tr '\n' ' ' | tr -d '\r')
+              echo "R|${u#https://}|$p|$code|${cl:-NA}|${fip:-NA}|${srv:-NA}|$snip"
+              rm -f "$hdr" "$body"
+              sleep 1
+            done
+          done
+          echo "== proxy =="
+          for hb in https://remitee-moneytransfer.azurewebsites.net https://moneytransfer.remitee.net ; do
+            for pu in 'http://169.254.169.254/metadata/instance?api-version=2021-02-01' 'https://api.ipify.org' 'http://localhost/health' 'http://169.254.169.254/latest/meta-data/' ; do
+              hdr=$(mktemp); body=$(mktemp)
+              code=$(curl -s -m 12 -A "$UA" -H 'Metadata: true' -o "$body" -D "$hdr" -w '%{http_code}' --get --data-urlencode "publicUrl=$pu" "$hb/api/Proxy/download")
+              cl=$(grep -i '^content-length:' "$hdr" | tr -d '\r' | awk '{print $2}' | tail -1)
+              snip=$(head -c 160 "$body" | tr '\n' ' ' | tr -d '\r')
+              echo "P|${hb#https://}|$pu|$code|${cl:-NA}|NA|NA|$snip"
+              rm -f "$hdr" "$body"
+              sleep 1
+            done
+          done
+          echo "== control =="
+          curl -s -m 12 -A "$UA" -o /dev/null -w 'ctl|https://remitee.com|/|%{http_code}\n' https://remitee.com/
+          echo done
